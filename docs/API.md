@@ -107,6 +107,7 @@ send `BEGIN`, `COMMIT` or `ROLLBACK` itself.
 public final String database;      // "" when none was chosen (the server's default)
 public final String consistency;   // the SET CONSISTENCY statement in force, or null
 public final String scanBudget;    // the SET SCAN BUDGET statement in force, or null
+public final String searchWait;    // the SET SEARCH WAIT ON statement in force, or null
 ```
 
 What `Connection.session()` returns and `Connection.restore` takes.
@@ -115,6 +116,7 @@ What `Connection.session()` returns and `Connection.restore` takes.
 
 ```java
 public Connection setConsistency(int level);          // ONE|QUORUM|ALL for later statements; returns this
+public Connection setSearchWait(boolean on);          // SET SEARCH WAIT ON / DEFAULT; returns this
 public Query      prepare(String sql);                // '?' placeholders, 1-based setters
 public long       execute(String sql);                // affected rows, or -1 for DDL
 public ResultSet  query(String sql);                  // a SELECT/CALL with no parameters
@@ -127,7 +129,7 @@ public <T> T      transaction(TransactionBody<T> body, int attempts, String begi
 public void       subscribe(String stream, String after, EventHandler handler);
 public boolean    isUsable();                         // !closed && !broken && !streaming
 public String     database();                         // the session database; "" when none was chosen
-public Session    session();                          // database, consistency override and scan budget as noted
+public Session    session();                          // database, consistency override, scan budget, search wait as noted
 public boolean    restore(Session state);             // put the session back to it; false: could not, close the connection
 public long       reconnects();                       // re-dials so far (never inside a transaction)
 public void       setReadTimeout(int millis);         // bound every read; 0 = none (default)
@@ -232,18 +234,28 @@ Semantics:
   have been dropped): the `USE` is sent on the new connection and decides;
   refused, it leaves the connection broken, to dial into the database it
   was in. The session's `SET
-  CONSISTENCY ...` and `SET SCAN BUDGET ...` — the last of each the server
-  accepted, sent as a statement on any path — are noted likewise and sent
-  again after the `USE`, in that order, unless `... DEFAULT` has cleared
-  them; a setting refused on the new connection fails the statement the
-  same way.
-- `session()` is the session as noted: `database`, `consistency` and
-  `scanBudget` (the `SET` statements in force, or `null`). `restore(state)`
+  CONSISTENCY ...`, `SET SCAN BUDGET ...` and `SET SEARCH WAIT ON` — the
+  last of each the server accepted, sent as a statement on any path — are
+  noted likewise and sent again after the `USE`, in that order, unless
+  `... DEFAULT` (or `SET SEARCH WAIT OFF`) has cleared them; one the server
+  refused is not noted, and a setting refused on the new connection fails
+  the statement the same way.
+- `setSearchWait(true)` sends `SET SEARCH WAIT ON`, `setSearchWait(false)`
+  `SET SEARCH WAIT DEFAULT`; the method and the statement are one setting.
+  With it on, an `INSERT`, `UPDATE` or `DELETE` outside a transaction
+  answers once its rows are searchable (full-text search indexes committed
+  on the members holding them, up to the statement timeout), so a search
+  that follows sees the write. A wait that fell short throws `cluster
+  error: search wait not met: the write is applied, but ...` — the write
+  is applied.
+- `session()` is the session as noted: `database`, `consistency`,
+  `scanBudget` and `searchWait` (the `SET` statements in force, or `null`). `restore(state)`
   puts the connection back to such a state for the next user of a pooled
   connection: `ROLLBACK` if a hand-written transaction is open, `USE` if
-  the database differs (`default` for an empty one), then the scan budget
-  and the consistency override — the state's statement, or `SET SCAN BUDGET
-  DEFAULT` / `SET CONSISTENCY DEFAULT` — each only when it differs. It
+  the database differs (`default` for an empty one), then the scan budget,
+  the search wait and the consistency override — the state's statement, or
+  `SET SCAN BUDGET DEFAULT` / `SET SEARCH WAIT DEFAULT` / `SET CONSISTENCY
+  DEFAULT` — each only when it differs. It
   returns `false`, and the connection is to be closed, when the connection
   is gone, closed or streaming or the server refuses a statement.
   `Pool.release` does this with the pool's own session: the pool's
@@ -386,7 +398,7 @@ Thread-safe. A malformed DSN throws from the constructor. The probe and
 discovery refresh run on one daemon thread per pool, started on first need.
 Every borrower gets a connection in the pool's session — its database
 (`default` without one), no transaction open, no consistency override, no
-scan budget: `release` puts back what the borrower changed
+scan budget, no search wait: `release` puts back what the borrower changed
 (`Connection.restore`), sending only what is needed, and closes a
 connection it cannot put back.
 `transaction` is `Connection.transaction` on one connection checked out

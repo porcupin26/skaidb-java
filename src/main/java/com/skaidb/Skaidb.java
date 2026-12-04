@@ -430,11 +430,17 @@ public final class Skaidb {
         public final String consistency;
         /** The {@code SET SCAN BUDGET ...} statement in force, or null: the server's budget. */
         public final String scanBudget;
+        /**
+         * The {@code SET SEARCH WAIT ON} statement in force, or null: writes
+         * answer without waiting for their rows to be searchable.
+         */
+        public final String searchWait;
 
-        Session(String database, String consistency, String scanBudget) {
+        Session(String database, String consistency, String scanBudget, String searchWait) {
             this.database = database;
             this.consistency = consistency;
             this.scanBudget = scanBudget;
+            this.searchWait = searchWait;
         }
     }
 
@@ -553,14 +559,17 @@ public final class Skaidb {
          */
         private volatile String database;
         /**
-         * The session's consistency override and its scan budget: the
-         * {@code SET CONSISTENCY ...} and {@code SET SCAN BUDGET ...}
-         * statement the server accepted last, each null while its setting
-         * is at the server's default. State of the server-side session
-         * like the database, so every dial sends them again (see dial).
+         * The session's consistency override, its scan budget and its
+         * search wait: the {@code SET CONSISTENCY ...}, {@code SET SCAN
+         * BUDGET ...} and {@code SET SEARCH WAIT ON} statement the server
+         * accepted last, each null while its setting is at the server's
+         * default ({@code SET SEARCH WAIT OFF} is that default too). State
+         * of the server-side session like the database, so every dial
+         * sends them again (see dial).
          */
         private volatile String consistencySetting;
         private volatile String scanBudgetSetting;
+        private volatile String searchWaitSetting;
         /** SO_TIMEOUT for every read, 0 = none; re-applied on each re-dial. */
         private volatile int readTimeoutMs = 0;
         /** How many times ensureLive re-dialled; see {@link #reconnects()}. */
@@ -673,7 +682,7 @@ public final class Skaidb {
                 // another database than the one the application chose, so
                 // a refusal here fails the dial, and the statement with it.
                 // So are the session's settings: its consistency override,
-                // then its scan budget. A statement must not run under
+                // then its scan budget, then its search wait. A statement must not run under
                 // other settings than the application set either.
                 String db = database;
                 try {
@@ -681,6 +690,8 @@ public final class Skaidb {
                     String setting = consistencySetting;
                     if (setting != null) sendOwn(setting);
                     setting = scanBudgetSetting;
+                    if (setting != null) sendOwn(setting);
+                    setting = searchWaitSetting;
                     if (setting != null) sendOwn(setting);
                 } catch (RuntimeException e) {
                     // No connection comes of this dial, so nothing would
@@ -721,18 +732,18 @@ public final class Skaidb {
          * itself).
          */
         public Session session() {
-            return new Session(database, consistencySetting, scanBudgetSetting);
+            return new Session(database, consistencySetting, scanBudgetSetting, searchWaitSetting);
         }
 
         /**
          * Put the session back to {@code state} — typically what {@link
          * #session} returned before the connection was lent out: a
          * transaction the application left open is rolled back, then the
-         * database is entered ({@code USE}), the scan budget and the
-         * consistency override set again or put back to their defaults
-         * ({@code SET SCAN BUDGET DEFAULT}, {@code SET CONSISTENCY
-         * DEFAULT}). Only what differs is sent, so a session nobody
-         * changed costs no round trip.
+         * database is entered ({@code USE}), the scan budget, the search
+         * wait and the consistency override set again or put back to their
+         * defaults ({@code SET SCAN BUDGET DEFAULT}, {@code SET SEARCH WAIT
+         * DEFAULT}, {@code SET CONSISTENCY DEFAULT}). Only what differs is
+         * sent, so a session nobody changed costs no round trip.
          *
          * <p>False when the session could not be put back — the connection
          * is gone, closed or still streaming, or the server refused one of
@@ -757,6 +768,8 @@ public final class Skaidb {
                 }
                 if (!java.util.Objects.equals(scanBudgetSetting, state.scanBudget))
                     sendOwn(state.scanBudget == null ? "SET SCAN BUDGET DEFAULT" : state.scanBudget);
+                if (!java.util.Objects.equals(searchWaitSetting, state.searchWait))
+                    sendOwn(state.searchWait == null ? "SET SEARCH WAIT DEFAULT" : state.searchWait);
                 if (!java.util.Objects.equals(consistencySetting, state.consistency))
                     sendOwn(state.consistency == null ? "SET CONSISTENCY DEFAULT" : state.consistency);
                 return isUsable();
@@ -854,6 +867,28 @@ public final class Skaidb {
         public Connection setConsistency(int level) {
             if (level < 0 || level > 2) throw new SkaidbException("bad consistency " + level);
             this.consistency = level;
+            return this;
+        }
+
+        /**
+         * Make this session's writes answer only once their rows are
+         * searchable ({@code true}: {@code SET SEARCH WAIT ON}), or answer
+         * at once again ({@code false}: {@code SET SEARCH WAIT DEFAULT}).
+         * With it on, an {@code INSERT}, {@code UPDATE} or {@code DELETE}
+         * outside a transaction answers once its full-text search indexes
+         * are committed on the members holding them, up to the statement
+         * timeout; a search that follows sees the write. A wait that fell
+         * short fails the statement with {@code search wait not met: the
+         * write is applied, ...} — the write IS applied.
+         *
+         * <p>The same setting as the statement itself: either one sets it,
+         * either one clears it. Like the scan budget it is the session's —
+         * sent again on a re-dial, put back when a {@link Pool} takes the
+         * connection back. Needs a server that knows {@code SET SEARCH
+         * WAIT}; an older one refuses it, and nothing is noted.
+         */
+        public Connection setSearchWait(boolean on) {
+            execute(on ? "SET SEARCH WAIT ON" : "SET SEARCH WAIT DEFAULT");
             return this;
         }
 
@@ -1293,8 +1328,8 @@ public final class Skaidb {
         /**
          * How many times this connection has re-dialled after a transport
          * failure. A re-dial puts the session back where it was: its
-         * database, its {@code SET CONSISTENCY} override and its {@code
-         * SET SCAN BUDGET} are sent again, and its prepared statements
+         * database, its {@code SET CONSISTENCY} override, its {@code
+         * SET SCAN BUDGET} and its {@code SET SEARCH WAIT ON} are sent again, and its prepared statements
          * are prepared again when they are next used. A transaction is
          * never re-dialled out of:
          * from the answer to its {@code BEGIN} — the helper's, or one the
@@ -1362,8 +1397,9 @@ public final class Skaidb {
         /**
          * What a statement the server accepted has changed in the session,
          * and a new connection has to be given again: a USE its database,
-         * a SET CONSISTENCY or SET SCAN BUDGET that setting — or, with
-         * DEFAULT, nothing any more. And a BEGIN of the application's has
+         * a SET CONSISTENCY, SET SCAN BUDGET or SET SEARCH WAIT that
+         * setting — or, with DEFAULT (or a search wait's OFF), nothing any
+         * more. And a BEGIN of the application's has
          * opened a transaction.
          */
         private void noteSession(String sql) {
@@ -1372,6 +1408,7 @@ public final class Skaidb {
             String[] set = sessionSetting(sql);
             if (set != null) {
                 if (set[0].equals("consistency")) consistencySetting = set[1];
+                else if (set[0].equals("search wait")) searchWaitSetting = set[1];
                 else scanBudgetSetting = set[1];
             }
             if (!helping && beginsTransaction(sql)) noted = true;
@@ -3007,11 +3044,13 @@ public final class Skaidb {
 
     /**
      * The session setting {@code sql} makes, when it is exactly one {@code
-     * SET CONSISTENCY ...} or {@code SET SCAN BUDGET ...} statement: its
-     * kind ({@code consistency} or {@code scan budget}), then the statement
-     * to send again on a new connection — as written, less its comments
-     * and its semicolon — or null when it puts the setting back ({@code
-     * ... DEFAULT}), so that nothing is to be sent again. Null for
+     * SET CONSISTENCY ...}, {@code SET SCAN BUDGET ...} or {@code SET
+     * SEARCH WAIT ...} statement: its kind ({@code consistency}, {@code
+     * scan budget} or {@code search wait}), then the statement to send
+     * again on a new connection — as written, less its comments and its
+     * semicolon — or null when it puts the setting back ({@code ...
+     * DEFAULT}, and {@code SET SEARCH WAIT OFF}, which is the same), so
+     * that nothing is to be sent again. Null for
      * everything else. The driver reads no further than the kind: what
      * the setting is, is between the application and the server.
      */
@@ -3028,10 +3067,14 @@ public final class Skaidb {
         } else if (words.length > 2 && words[1].equalsIgnoreCase("SCAN") && words[2].equalsIgnoreCase("BUDGET")) {
             kind = "scan budget";
             value = 3;
+        } else if (words.length > 2 && words[1].equalsIgnoreCase("SEARCH") && words[2].equalsIgnoreCase("WAIT")) {
+            kind = "search wait";
+            value = 3;
         } else {
             return null;
         }
-        boolean back = words.length > value && words[value].equalsIgnoreCase("DEFAULT");
+        boolean back = words.length > value && (words[value].equalsIgnoreCase("DEFAULT")
+                || (kind.equals("search wait") && words[value].equalsIgnoreCase("OFF")));
         return new String[] { kind, back ? null : s };
     }
 
@@ -3310,8 +3353,8 @@ public final class Skaidb {
      * Pooled connections are dialed with the pool's connect options, so they
      * inherit TLS, credentials, consistency and the session database, and
      * every borrower gets one in that session: what a borrower changed
-     * with {@code USE}, {@code SET CONSISTENCY} or {@code SET SCAN BUDGET},
-     * or left open with {@code BEGIN}, is put back when the connection is
+     * with {@code USE}, {@code SET CONSISTENCY}, {@code SET SCAN BUDGET} or
+     * {@code SET SEARCH WAIT}, or left open with {@code BEGIN}, is put back when the connection is
      * returned (see {@link #release}). One
      * that loses its socket re-dials in the pool's order (usable members
      * first, the one it lost last). An idle connection the server has
@@ -3515,7 +3558,7 @@ public final class Skaidb {
         /** A pool dialing with {@code connect}, sized and balanced by {@code options}. */
         public Pool(ConnectOptions connect, PoolOptions options) {
             this.opts = connect.copy().validate();
-            this.home = new Session(opts.database, null, null);
+            this.home = new Session(opts.database, null, null, null);
             PoolOptions o = options.copy();
             this.maxsize = o.maxSize;
             this.policy = o.loadBalancing;
@@ -3596,8 +3639,8 @@ public final class Skaidb {
          * session, so first it is put back there ({@link
          * Connection#restore}) if its borrower moved it: a transaction
          * left open is rolled back, the pool's database entered again
-         * ({@code default} for a pool without one), a scan budget and a
-         * consistency override put back to their defaults. A borrower
+         * ({@code default} for a pool without one), a scan budget, a search
+         * wait and a consistency override put back to their defaults. A borrower
          * that changed nothing costs no round trip. The connection is
          * closed instead of kept if it cannot be put back, if it is broken
          * or still streaming, if its member is ejected, not ready or

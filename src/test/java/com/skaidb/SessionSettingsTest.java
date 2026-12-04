@@ -16,8 +16,8 @@ import org.junit.jupiter.api.Test;
 /**
  * A connection's session settings survive a re-dial. Besides its database,
  * a session carries a consistency override ({@code SET CONSISTENCY ...})
- * and a scan budget ({@code SET SCAN BUDGET ...}); both live on the server
- * side of the socket. The driver notes each one the server accepted, as it
+ * a scan budget ({@code SET SCAN BUDGET ...}) and a search wait ({@code
+ * SET SEARCH WAIT ON}); all live on the server side of the socket. The driver notes each one the server accepted, as it
  * notes a {@code USE}, and sends it again on a new connection — after the
  * session database and before the statement — so that no statement ever
  * runs under other settings than the application set. Against the scripted
@@ -29,6 +29,8 @@ class SessionSettingsTest {
     static final String BUDGET = "SET SCAN BUDGET ROWS 1";
     static final String ALL = "SET CONSISTENCY ALL";
     static final String SCAN = "SELECT id FROM notes";
+    static final String WAIT = "SET SEARCH WAIT ON";
+    static final String NO_WAIT = "SET SEARCH WAIT DEFAULT";
     static final String REFUSED = "resource limit: scan budget exceeded (2 rows examined)";
 
     static Skaidb.ConnectOptions options(ConformanceServer s) { return TransactionTest.options(s); }
@@ -140,6 +142,83 @@ class SessionSettingsTest {
             assertEquals(2, c.reconnects());
         }
         assertNull(server.finish());
+    }
+
+    /**
+     * {@code SET SEARCH WAIT ON} is the session's too: a new connection gets
+     * it back after the consistency override and the scan budget. Without
+     * it a write the application asked to answer once searchable would
+     * answer at once after a member's restart.
+     */
+    @Test
+    void aSearchWaitIsSentAgainAfterTheOtherSettings() throws Exception {
+        ConformanceServer server = ConformanceServer.sessions(List.of(
+            List.of(q("USE \"app\"", ok()), q(WAIT, ok()), q(ALL, ok()), q(BUDGET, ok()),
+                q("set search wait on; -- writes answer once searchable", ok()).thenHangUp()),
+            List.of(q("USE \"app\"", ok()), q(ALL, ok()), q(BUDGET, ok()), q("set search wait on", ok()),
+                q(SCAN, rows(1)))));
+        try (Skaidb.Connection c = Skaidb.connect(options(server).database("app"))) {
+            c.execute(WAIT);
+            c.execute(ALL);
+            c.execute(BUDGET);
+            c.execute("set search wait on; -- writes answer once searchable");
+            assertEquals("set search wait on", c.session().searchWait);
+            lost(c, server, 1);
+            assertEquals(1, c.query(SCAN).getRowCount());
+        }
+        assertNull(server.finish());
+        assertEquals(List.of("USE \"app\"", ALL, BUDGET, "set search wait on", SCAN), sent(server, 1));
+    }
+
+    /**
+     * {@code SET SEARCH WAIT OFF} and {@code ... DEFAULT} clear the note;
+     * {@link Skaidb.Connection#setSearchWait} and the statement are one
+     * setting; one the server refused was never the session's.
+     */
+    @Test
+    void aSearchWaitIsClearedByOffOrDefaultAndTheHelperIsTheSameSetting() throws Exception {
+        String refused = "SET SEARCH WAIT needs a driver connection";
+        ConformanceServer server = ConformanceServer.sessions(List.of(
+            // on, then off: nothing to send again
+            List.of(q(WAIT, ok()), q("set search wait off ;", ok()).thenHangUp()),
+            // the helper sets it ...
+            List.of(q(SCAN, rows(1)), q(WAIT, ok()).thenHangUp()),
+            List.of(q(WAIT, ok()), q(SCAN, rows(1)),
+                // ... and the statement clears it
+                q(NO_WAIT, ok()).thenHangUp()),
+            // the statement sets it, the helper clears it
+            List.of(q(SCAN, rows(1)), q(WAIT, ok()), q(NO_WAIT, ok()).thenHangUp()),
+            // refused: not noted
+            List.of(q(SCAN, rows(1)), q(WAIT, error(refused)).thenHangUp()),
+            List.of(q(SCAN, rows(1)))));
+        try (Skaidb.Connection c = Skaidb.connect(options(server))) {
+            c.execute(WAIT);
+            c.execute("set search wait off ;");
+            assertNull(c.session().searchWait);
+            lost(c, server, 1);
+            assertEquals(1, c.query(SCAN).getRowCount());
+            assertSame(c, c.setSearchWait(true));
+            assertEquals(WAIT, c.session().searchWait);
+            lost(c, server, 2);
+            assertEquals(1, c.query(SCAN).getRowCount());
+            c.execute(NO_WAIT);
+            lost(c, server, 3);
+            assertEquals(1, c.query(SCAN).getRowCount());
+            c.execute(WAIT);
+            c.setSearchWait(false);
+            lost(c, server, 4);
+            assertEquals(1, c.query(SCAN).getRowCount());
+            assertEquals(refused, assertThrows(Skaidb.SkaidbException.class, () -> c.setSearchWait(true)).getMessage());
+            assertNull(c.session().searchWait);
+            lost(c, server, 5);
+            assertEquals(1, c.query(SCAN).getRowCount());
+            assertEquals(5, c.reconnects());
+        }
+        assertNull(server.finish());
+        assertEquals(List.of(SCAN, WAIT), sent(server, 1), "off: not sent again");
+        assertEquals(List.of(WAIT, SCAN, NO_WAIT), sent(server, 2), "the helper's: sent again");
+        assertEquals(List.of(SCAN, WAIT, NO_WAIT), sent(server, 3), "the statement's, cleared");
+        assertEquals(List.of(SCAN), sent(server, 5), "the refused one is not sent again");
     }
 
     @Test
@@ -267,6 +346,13 @@ class SessionSettingsTest {
         sets.put("SET SCAN BUDGET ROWS 1 -- tight", new String[] { "scan budget", "SET SCAN BUDGET ROWS 1" });
         sets.put("SET SCAN BUDGET DEFAULT", new String[] { "scan budget", null });
         sets.put("SET  SCAN\nBUDGET  Default -- back", new String[] { "scan budget", null });
+        sets.put("SET SEARCH WAIT ON", new String[] { "search wait", "SET SEARCH WAIT ON" });
+        sets.put("set search wait on; -- once searchable", new String[] { "search wait", "set search wait on" });
+        sets.put("  Set\tSearch  Wait ON ; ", new String[] { "search wait", "Set\tSearch  Wait ON" });
+        sets.put("SET SEARCH WAIT OFF", new String[] { "search wait", null });
+        sets.put("set search wait off;", new String[] { "search wait", null });
+        sets.put("SET SEARCH WAIT DEFAULT", new String[] { "search wait", null });
+        sets.put("SET  SEARCH\nWAIT  Default -- back", new String[] { "search wait", null });
         // The driver reads no further than the kind: what follows is the server's to judge.
         sets.put("SET CONSISTENCY sometimes", new String[] { "consistency", "SET CONSISTENCY sometimes" });
         sets.put("SET SCAN BUDGET", new String[] { "scan budget", "SET SCAN BUDGET" });
@@ -280,6 +366,7 @@ class SessionSettingsTest {
                 "", "SET", "SET SCAN", "SET SCANBUDGET ROWS 1", "SET SCAN_BUDGET ROWS 1",
                 "SET CONSISTENCY=ALL", "SETCONSISTENCY ALL", "RESET CONSISTENCY", "SET CONFIG storage.scan_row_budget = 1",
                 "SET CONSISTENCY ALL; SELECT 1", "SET SCAN BUDGET ROWS 1;;", "-- SET CONSISTENCY ALL",
+                "SET SEARCH", "SET SEARCHWAIT ON", "SET SEARCH_WAIT ON", "SET SEARCH WAIT ON; SELECT 1",
                 "SELECT 'SET CONSISTENCY ALL'", "USE app", "BEGIN" }) {
             assertNull(Skaidb.sessionSetting(other), other);
         }

@@ -17,7 +17,7 @@ import org.junit.jupiter.api.Test;
  * reaches each borrower in the pool's session — in the pool's database
  * (its {@code database} option, else {@code default}, where every new
  * connection starts), with no transaction open, no consistency override
- * and no scan budget of an earlier borrower. When a connection comes back
+ * and no scan budget or search wait of an earlier borrower. When a connection comes back
  * and the driver's notes say its borrower moved it, the pool puts it back
  * before the next borrower gets it, sending only what is needed; a
  * connection that cannot be put back is closed instead of pooled. Against
@@ -31,6 +31,8 @@ class PoolSessionTest {
     static final String COUNT = "SELECT count(*) FROM notes";
     static final String NO_BUDGET = "SET SCAN BUDGET DEFAULT";
     static final String NO_OVERRIDE = "SET CONSISTENCY DEFAULT";
+    static final String WAIT = "SET SEARCH WAIT ON";
+    static final String NO_WAIT = "SET SEARCH WAIT DEFAULT";
 
     static Skaidb.ConnectOptions options(ConformanceServer s) { return TransactionTest.options(s); }
     static ConformanceServer.Exchange q(String sql, byte[]... responses) { return TransactionTest.q(sql, responses); }
@@ -277,6 +279,39 @@ class PoolSessionTest {
         }
         assertNull(server.finish());
         assertEquals(List.of(COUNT), sent(server, 1));
+    }
+
+    /**
+     * A borrower's {@code SET SEARCH WAIT ON} is not the next borrower's:
+     * the pool puts it back with one {@code SET SEARCH WAIT DEFAULT}, after
+     * the scan budget and before the consistency override; a borrower that
+     * turned it off again costs nothing.
+     */
+    @Test
+    void aBorrowersSearchWaitIsPutBack() throws Exception {
+        ConformanceServer server = ConformanceServer.sessions(List.of(List.of(
+            q(WAIT, ok()), q(NO_WAIT, ok()),
+            q(ALL, ok()), q(BUDGET, ok()), q(WAIT, ok()), q(NO_BUDGET, ok()), q(NO_WAIT, ok()), q(NO_OVERRIDE, ok()),
+            // on, then off again by the borrower itself: nothing left to put back
+            q(WAIT, ok()), q(NO_WAIT, ok()),
+            q(COUNT, counted(3)))));
+        try (Skaidb.Pool pool = pool(options(server))) {
+            pool.withConnection(c -> c.execute(WAIT));
+            assertEquals(List.of(WAIT, NO_WAIT), sent(server, 0));
+            pool.withConnection(c -> {
+                c.execute(ALL);
+                c.execute(BUDGET);
+                return c.setSearchWait(true);
+            });
+            assertEquals(8, server.requests().size());
+            pool.withConnection(c -> c.setSearchWait(true).setSearchWait(false));
+            assertEquals(10, server.requests().size());
+            assertEquals(3, (long) pool.withConnection(c -> {
+                assertNull(c.session().searchWait);
+                return count(c);
+            }));
+        }
+        assertNull(server.finish());
     }
 
     // ---- the same for a pool of one's own -------------------------------------------------------

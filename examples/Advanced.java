@@ -12,7 +12,7 @@ import java.util.UUID;
 // The rest of the API in one file: a DSN with a seed list and a session
 // database, typed parameters (arrays, documents, UUIDs, timestamps), a
 // one-round-trip batch, per-statement consistency, streaming a large result,
-// the abandon/drain rule, a pool balanced across the members, a
+// the abandon/drain rule, a write that must be searchable at once, a pool balanced across the members, a
 // multi-result-set CALL and a change stream.
 //
 //   javac -d out src/main/java/com/skaidb/Skaidb.java examples/Advanced.java
@@ -65,6 +65,21 @@ public class Advanced {
             }
             // The stream is closed, so the connection is usable again.
             System.out.println("streamed " + seen + " then stopped; usable=" + conn.isUsable());
+
+            // ---- searchable writes: with the session's search wait on, a write
+            // answers once its rows are in the full-text index, so the search
+            // right after it sees them. A wait that falls short throws
+            // "search wait not met: the write is applied, ..." - the write IS applied.
+            conn.execute("CREATE TABLE IF NOT EXISTS notes (PRIMARY KEY (id))");
+            conn.execute("CREATE SEARCH INDEX IF NOT EXISTS notes_fts ON notes (body)");
+            conn.setSearchWait(true);                       // SET SEARCH WAIT ON
+            conn.prepare("INSERT INTO notes (id, body) VALUES (?, ?)")
+                .setLong(1, 1).setString(2, "the quick brown fox")
+                .executeUpdate();
+            Skaidb.ResultSet hits = conn.query("SELECT id FROM notes WHERE MATCH(body, 'fox')");
+            System.out.println("searchable at once: " + hits.getRowCount() + " hit(s)");
+            conn.setSearchWait(false);                      // SET SEARCH WAIT DEFAULT
+            conn.execute("DROP TABLE notes");
 
             // ---- a CALL whose body EMITs several result sets.
             // Skaidb.ResultSet rs = conn.query("CALL report()");

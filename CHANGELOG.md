@@ -4,6 +4,23 @@ All notable changes to the skaidb Java driver. The driver has its own
 version series, independent of the skaidb server; see the README's
 compatibility section for which server versions each release speaks to.
 
+## Unreleased
+
+**Added**
+- `SET SEARCH WAIT`: a session's search wait is kept like its scan budget.
+  A `SET SEARCH WAIT ON` the server accepted is noted and sent again on a
+  re-dialled connection, after the session database, the consistency
+  override and the scan budget; `SET SEARCH WAIT OFF` and `... DEFAULT`
+  clear the note, and one the server refused is not noted. A `Pool` puts a
+  borrower's search wait back with one `SET SEARCH WAIT DEFAULT` (after the
+  scan budget, before the consistency override), and so do
+  `Connection.restore` and JDBC's `endRequest()`; a borrower that turned
+  it on and off again costs no round trip. `Skaidb.Session.searchWait` is
+  the statement in force.
+- `Connection.setSearchWait(boolean)`: `SET SEARCH WAIT ON` / `SET SEARCH
+  WAIT DEFAULT`, one setting with the statement. With it on, a write
+  outside a transaction answers once its rows are searchable.
+
 ## 1.5.2 (2026-11-16)
 
 A connection the server closed while it sat idle costs no statement, a

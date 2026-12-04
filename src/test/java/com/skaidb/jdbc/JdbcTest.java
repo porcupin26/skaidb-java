@@ -1289,6 +1289,33 @@ class JdbcTest {
     // ---- a pool's request boundaries (JDBC 4.3 beginRequest / endRequest) --------------------
 
     @Test
+    void aRequestThatEndsPutsASearchWaitBack() throws Exception {
+        byte[] ok = ConformanceServer.ddlResponse();
+        byte[] three = ConformanceServer.rowsResponse(new String[] { "count" }, new Object[] { 3L });
+        ConformanceServer server = new ConformanceServer("ok", List.of(
+            // a request turns it on: its end turns it off with one statement
+            query("SET SEARCH WAIT ON", ok), query("SET SEARCH WAIT DEFAULT", ok),
+            // one that turns it on and off again leaves nothing to put back
+            query("SET SEARCH WAIT ON", ok), query("set search wait off", ok),
+            query("SELECT count(*) FROM notes", three)));
+        try (Connection c = DriverManager.getConnection(url(server, ""), creds());
+             Statement st = c.createStatement()) {
+            c.beginRequest();
+            st.execute("SET SEARCH WAIT ON");
+            c.endRequest();
+            assertEquals(2, server.requests().size());
+            c.beginRequest();
+            c.unwrap(Skaidb.Connection.class).setSearchWait(true);
+            st.execute("set search wait off");
+            c.endRequest();
+            c.beginRequest();
+            assertTrue(st.executeQuery("SELECT count(*) FROM notes").next());
+            c.endRequest();
+        }
+        finish(server);
+    }
+
+    @Test
     void aRequestThatEndsLeavesTheSessionAsItFoundIt() throws Exception {
         String budget = "SET SCAN BUDGET ROWS 1";
         String all = "SET CONSISTENCY ALL";

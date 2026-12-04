@@ -23,8 +23,8 @@ The port defaults to 7000. The path is the session database (entered with
 `USE` after every connect and reconnect); `setCatalog`, or a `USE` sent
 through a statement, changes it, and a reconnect then enters the database
 the connection was last in. `getCatalog()` is that database, however it
-was entered. A `SET CONSISTENCY ...` or `SET SCAN BUDGET ...` sent through
-a statement is kept across a reconnect too. Values are percent-decoded (`%40`
+was entered. A `SET CONSISTENCY ...`, `SET SCAN BUDGET ...` or `SET SEARCH
+WAIT ON` sent through a statement is kept across a reconnect too. Values are percent-decoded (`%40`
 is `@`; a `+` stays a `+`). Keys given as `Properties` (including the
 `user`/`password` of `DriverManager.getConnection(url, user, password)`)
 override the URL's. An unknown key in the URL is an error; unknown
@@ -109,12 +109,14 @@ statement throws `SQLTransactionRollbackException` (`40003`) instead.
 
 **A borrower's session.** A pooled physical connection keeps its session
 from one borrower to the next: the database a borrower entered with a `USE`
-statement, a `SET CONSISTENCY` override, a `SET SCAN BUDGET`. The driver
+statement, a `SET CONSISTENCY` override, a `SET SCAN BUDGET`, a `SET
+SEARCH WAIT ON`. The driver
 puts it back at the request boundaries of JDBC 4.3. A pool that calls
 `Connection.beginRequest()` when it lends a connection and `endRequest()`
 when it takes it back gets, at `endRequest()`, the session the request
 began in: a streamed result set still open is closed, a transaction still
-open is rolled back, then `USE`, `SET SCAN BUDGET` and `SET CONSISTENCY` —
+open is rolled back, then `USE`, `SET SCAN BUDGET`, `SET SEARCH WAIT` and
+`SET CONSISTENCY` —
 the statements in force when the request began, or their `DEFAULT` — are
 sent for whatever the borrower changed, and nothing for a borrower that
 changed nothing. What the pool's own connection-init statement set up is
@@ -131,8 +133,8 @@ changes hands, and what one borrower set with SQL the next one finds. A
 pool resets by itself what was changed through the JDBC API —
 `setCatalog`, `setAutoCommit`, `setReadOnly` — so with such a pool name
 the database in the URL, change it with `setCatalog` rather than with a
-`USE` statement, and put a `SET CONSISTENCY` or `SET SCAN BUDGET` back
-(`... DEFAULT`) before the connection is closed.
+`USE` statement, and put a `SET CONSISTENCY`, `SET SCAN BUDGET` or `SET
+SEARCH WAIT` back (`... DEFAULT`) before the connection is closed.
 
 **Balancing across members.** A JDBC pool opens each physical connection
 through the driver, which dials the URL's hosts in shuffled order and keeps

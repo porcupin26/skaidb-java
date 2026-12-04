@@ -253,6 +253,29 @@ conn.prepare("SELECT ... WHERE id = ?")                // this statement only
 The per-statement form is the one to use from a connection shared by
 several threads: the connection-level field is a plain shared setting.
 
+### Searchable writes (`SET SEARCH WAIT`)
+
+A write answers once it is applied; its rows become searchable through a
+full-text search index a moment later. When a search right after a write
+must see it, turn the session's search wait on:
+
+```java
+conn.setSearchWait(true);                    // the same as conn.execute("SET SEARCH WAIT ON")
+conn.prepare("INSERT INTO notes (id, body) VALUES (?, ?)").setLong(1, 9).setString(2, "hello world")
+    .executeUpdate();                        // answers once the row is searchable
+Skaidb.ResultSet hits = conn.query("SELECT id FROM notes WHERE MATCH(body, 'hello')");
+conn.setSearchWait(false);                   // SET SEARCH WAIT DEFAULT
+```
+
+With it on, an `INSERT`, `UPDATE` or `DELETE` outside a transaction answers
+only once its rows are searchable on the members holding them, up to the
+statement timeout. A wait that fell short throws `cluster error: search
+wait not met: the write is applied, but N of M members ...` — the write
+**is** applied; do not repeat it. `SET SEARCH WAIT OFF` and `... DEFAULT`
+both turn it off. Like the scan budget it belongs to the session: it is
+sent again after a re-dial and put back when a pool takes the connection
+back (see [Errors and reconnection](#errors-and-reconnection)).
+
 ### Timeouts
 
 Connecting to a seed times out after 10 seconds. By default there is **no
@@ -623,17 +646,19 @@ try (Skaidb.Pool pool = new Skaidb.Pool("skaidb://u:p@h1:7000,h2:7000/app", 8)) 
   parking it.
 - Every borrower gets a connection in the pool's own session: in the
   pool's database (the DSN's, or `default` when it names none), with no
-  transaction open, no `SET CONSISTENCY` override and no scan budget. What
-  a borrower changed is put back when the connection is returned —
-  `ROLLBACK` for a transaction left open, `USE` for the database, `SET SCAN
-  BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT` — and only what it changed: a
-  borrower that changed nothing costs no round trip. A connection that
+  transaction open, no `SET CONSISTENCY` override, no scan budget and no
+  search wait. What a borrower changed is put back when the connection is
+  returned — `ROLLBACK` for a transaction left open, `USE` for the
+  database, `SET SCAN BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`, `SET
+  CONSISTENCY DEFAULT` — and only what it changed: a borrower that changed
+  nothing (or turned the search wait on and off again) costs no round trip. A connection that
   cannot be put back is closed instead of kept (a server older than 0.349
   refuses `SET CONSISTENCY DEFAULT`, so there a borrower's consistency
   override costs the connection). Choose a pool's database in its DSN; a
   `USE` lasts for one borrow.
 - A pool of your own does the same with `conn.session()` — the session as
-  the driver notes it: database, consistency override, scan budget — and
+  the driver notes it: database, consistency override, scan budget, search
+  wait — and
   `conn.restore(session)`, which puts a connection back to it and returns
   `false` when it could not (close the connection then).
 - `pool.transaction(body)` runs a [transaction](#transactions) on one
@@ -794,7 +819,7 @@ broken and closes its socket at once: the server drops the session, and a
 transaction left open on it, with the socket rather than when the
 connection is next used. The next statement re-dials through the seed
 list, re-authenticates, re-enters the session database, sets the session's
-consistency override and scan budget again and clears the
+consistency override, scan budget and search wait again and clears the
 prepared-statement cache — a recovered connection is the session the
 broken one was. The failed statement itself is **not retried**: it may
 already have executed, and an ambiguous write must never be repeated
@@ -836,13 +861,15 @@ you from saying where to go instead. The settings are sent, then your
 refused, the connection stays in the database it was in and dials into it
 again for the next statement.
 
-The session's settings are restored the same way. A `SET CONSISTENCY ...`
-and a `SET SCAN BUDGET ...` statement the server accepted are noted, the
-last of each kind, and sent again on the new socket — after the session
-database, the consistency override first — before the statement that
-caused the re-dial; `SET CONSISTENCY DEFAULT` and `SET SCAN BUDGET DEFAULT`
-clear the note, so nothing is sent for a setting that is back at its
-default. If the server refuses a setting there, the statement fails with
+The session's settings are restored the same way. A `SET CONSISTENCY ...`,
+a `SET SCAN BUDGET ...` and a `SET SEARCH WAIT ON` statement the server
+accepted are noted, the last of each kind, and sent again on the new socket
+— after the session database: the consistency override, then the scan
+budget, then the search wait — before the statement that caused the
+re-dial; `SET CONSISTENCY DEFAULT`, `SET SCAN BUDGET DEFAULT`, `SET SEARCH
+WAIT OFF` and `SET SEARCH WAIT DEFAULT` clear the note, so nothing is sent
+for a setting that is back at its default. One the server refused is not
+noted. If the server refuses a setting there, the statement fails with
 that error: it never runs under other settings than the ones you set.
 
 ## JDBC
@@ -950,8 +977,10 @@ reference, including the type mapping and the metadata sources, is
 - A transaction conflict is answered by a standalone server ≥ 0.346.
   Against a server that never answers one, `transaction(body)` runs its
   body once.
-- A session's settings (`SET CONSISTENCY`, `SET SCAN BUDGET`) are sent again
-  after a re-dial as you wrote them, on any server. Putting a consistency
+- A session's settings (`SET CONSISTENCY`, `SET SCAN BUDGET`, `SET SEARCH
+  WAIT`) are sent again after a re-dial as you wrote them, on any server.
+  `SET SEARCH WAIT` (and `setSearchWait`) needs a server that knows it; an
+  older one refuses it, and nothing is noted. Putting a consistency
   override *back* — which a `Pool` does for the next borrower, and
   `restore`/JDBC's `endRequest()` for a pool of your own — takes `SET
   CONSISTENCY DEFAULT`, which a server knows from 0.349 on: against an
