@@ -274,7 +274,7 @@ wait not met: the write is applied, but N of M members ...` — the write
 **is** applied; do not repeat it. `SET SEARCH WAIT OFF` and `... DEFAULT`
 both turn it off. Like the scan budget it belongs to the session: it is
 sent again after a re-dial and put back when a pool takes the connection
-back (see [Errors and reconnection](#errors-and-reconnection)).
+back (see [Errors and reconnection](#errors-and-reconnection)). It has no effect inside a transaction: neither the transaction's writes nor its `COMMIT` wait. Turn it on only once every member of the cluster runs a skaidb release that knows `SET SEARCH WAIT`: the driver sends it again on a re-dialled connection, and a member of an earlier release refuses it — and with it every statement after it on that connection.
 
 ### Timeouts
 
