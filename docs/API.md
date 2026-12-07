@@ -8,7 +8,7 @@ is described in [JDBC.md](JDBC.md).
 ## `Skaidb`
 
 ```java
-public static final String VERSION;                  // the driver version, e.g. "1.5.2"
+public static final String VERSION;                  // the driver version, e.g. "1.6.0"
 public static String version();                      // same, as a method
 
 public static final int CONSISTENCY_ONE    = 0;

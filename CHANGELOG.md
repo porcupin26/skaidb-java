@@ -6,6 +6,11 @@ compatibility section for which server versions each release speaks to.
 
 ## Unreleased
 
+## 1.6.0 (2026-12-07)
+
+A session's search wait is kept like its scan budget, and
+`Connection.setSearchWait` sets it.
+
 **Added**
 - `SET SEARCH WAIT`: a session's search wait is kept like its scan budget.
   A `SET SEARCH WAIT ON` the server accepted is noted and sent again on a
