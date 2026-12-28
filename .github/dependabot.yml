@@ -4,6 +4,13 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # JUnit 6 needs Java 17; the driver supports, and CI tests, Java 11.
+      - dependency-name: "org.junit.jupiter:*"
+        versions: [">=6"]
+      # Surefire 3.7 needs Maven 3.9; the README promises that 3.6.3 builds.
+      - dependency-name: "org.apache.maven.plugins:maven-surefire-plugin"
+        versions: [">=3.7"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
