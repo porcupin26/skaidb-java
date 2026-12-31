@@ -54,7 +54,7 @@ public final class Skaidb {
      */
     public static final String VERSION = detectVersion();
 
-    private static final String FALLBACK_VERSION = "1.6.0";
+    private static final String FALLBACK_VERSION = "1.7.0";
 
     private static String detectVersion() {
         try {
@@ -312,6 +312,42 @@ public final class Skaidb {
     public static class SkaidbException extends RuntimeException {
         private static final long serialVersionUID = 1L;
         public SkaidbException(String message) { super(message); }
+
+        /** Classifies a server reply. A code alone never authorizes replaying a write. */
+        public String serverCode() {
+            String msg = getMessage();
+            if (msg == null) return null;
+            if (msg.startsWith("batch row ") && msg.endsWith(" rows applied before it)")) {
+                if (!msg.endsWith(" (0 rows applied before it)")) return "partial_write";
+                msg = msg.substring(msg.indexOf(": ") + 2);
+            }
+            if (msg.contains("; rows of this statement that were written before that and stay: ") ||
+                msg.contains("statement had already written part of its rows")) return "partial_write";
+            if (msg.startsWith("cluster error: ")) msg = msg.substring("cluster error: ".length());
+            if (msg.startsWith("CAS outcome unknown:") ||
+                msg.startsWith("COMMIT outcome unknown:") ||
+                msg.startsWith("write outcome unknown:") ||
+                msg.startsWith("write quorum not met: 0/")) return "outcome_unknown";
+            if (msg.startsWith("CAS partial outcome:")) return "partial_write";
+            if (msg.startsWith("write quorum not met:")) return "under_replicated";
+            if (msg.startsWith("CAS applied;") || msg.startsWith("search wait not met: the write is applied")) return "applied";
+            if (msg.contains("not applied; safe to retry")
+                    || (msg.startsWith("COMMIT ") && msg.contains("nothing was applied"))) return "not_applied";
+            if (msg.startsWith("read quorum not met:") ||
+                msg.startsWith("search incomplete:") ||
+                msg.startsWith("the members do not have the same rows for this search yet")) return "read_quorum";
+            if (msg.startsWith("the search index is behind")) return "search_index_behind";
+            if (msg.startsWith("resource limit: scan budget exceeded") ||
+                msg.startsWith("scan budget exceeded")) return "scan_budget";
+            if (msg.startsWith("unique violation:")) return "duplicate_key";
+            if (msg.startsWith("check violation:")) return "check_violation";
+            if (msg.startsWith("unsupported: search index '") &&
+                msg.endsWith("' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly")) return "not_ready";
+            if (msg.startsWith("resyncing:") ||
+                msg.startsWith("not ready:")) return "not_ready";
+            if (msg.startsWith("transaction conflict:")) return "transaction_conflict";
+            return null;
+        }
         public SkaidbException(String message, Throwable cause) { super(message, cause); }
     }
 

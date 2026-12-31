@@ -52,6 +52,13 @@ final class Errors {
 
     /** A statement the server (or the driver's own checks) refused. */
     private static SQLException server(String msg, String m, Throwable e) {
+        String code = ((Skaidb.SkaidbException) e).serverCode();
+        if ("outcome_unknown".equals(code) || "partial_write".equals(code) || "applied".equals(code)
+                || "under_replicated".equals(code))
+            return new SQLNonTransientException(msg, "XX000", e);
+        if ("not_applied".equals(code) || "read_quorum".equals(code) || "search_index_behind".equals(code))
+            return new java.sql.SQLTransientException(msg, "HY000", e);
+        if ("not_ready".equals(code)) return new java.sql.SQLTransientException(msg, "57P03", e);
         // A COMMIT refused because another writer changed a row the
         // transaction writes: nothing was committed, running it again is safe.
         if (e instanceof Skaidb.TransactionConflictException) return new SQLTransactionRollbackException(msg, "40001", e);
